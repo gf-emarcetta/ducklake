@@ -542,6 +542,12 @@ string PostgresMetadataManager::GetSnapshotAndStatsAndChangesQuery(DuckLakeSnaps
 	return PostgresQuery(remote_query);
 }
 
+string PostgresMetadataManager::MetadataSideQuery(DuckLakeSnapshot snapshot, string query) const {
+	// the query names the schema (the file list's prefix): run it in Postgres, as the file list
+	SubstituteSnapshotPlaceholders(snapshot, query);
+	return PostgresQuery(query);
+}
+
 bool PostgresMetadataManager::MaterializeStatsCTEs() const {
 	// Postgres misplans several inlined stats joins and rescans the stats for every surviving file
 	return true;

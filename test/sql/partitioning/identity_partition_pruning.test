@@ -1,0 +1,171 @@
+# name: test/sql/partitioning/identity_partition_pruning.test
+# description: Equality / IN filters on identity partitions find their files through ducklake_file_partition_value,
+#              and never drop a file: other specs, escaped strings, NULL partitions, OR filters
+# group: [partitioning]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{UUID}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS ducklake (DATA_PATH '{DATA_PATH}/ducklake_identity_prune', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+USE ducklake
+
+statement ok
+CREATE TABLE t (exp VARCHAR, shot INTEGER, stage VARCHAR, v DOUBLE);
+
+statement ok
+ALTER TABLE t SET PARTITIONED BY (exp, shot, stage);
+
+statement ok
+INSERT INTO t SELECT 'm' || (i % 2), i // 10, 's' || (i % 3), i FROM range(300) r(i);
+
+# strings hive partitioning escapes, and a NULL partition
+statement ok
+INSERT INTO t VALUES ('a/b', 1, 'x=y', 1000), ('sp ace', 1, 'p%q', 1001), (NULL, NULL, NULL, 1002), ('m0', 7, NULL, 1003);
+
+query I
+SELECT sum(v) FROM t WHERE exp = 'm0' AND shot = 7 AND stage = 's1'
+----
+146.0
+
+query I
+SELECT count(*) FROM t WHERE shot IN (3, 4, 5)
+----
+30
+
+query I
+SELECT count(*) FROM t WHERE shot = 3 AND stage IN ('s0', 's2')
+----
+7
+
+query I
+SELECT count(*) FROM t WHERE exp = 'm1'
+----
+150
+
+# no match
+query I
+SELECT count(*) FROM t WHERE shot = 99999
+----
+0
+
+query I
+SELECT v FROM t WHERE exp = 'a/b' AND stage = 'x=y'
+----
+1000
+
+query I
+SELECT v FROM t WHERE exp = 'sp ace' AND stage = 'p%q'
+----
+1001
+
+query I
+SELECT v FROM t WHERE exp = 'm0' AND shot = 7 AND stage IS NULL
+----
+1003
+
+query I
+SELECT v FROM t WHERE exp IS NULL
+----
+1002
+
+# OR is not pruned through partition values, and stays correct
+query I
+SELECT count(*) FROM t WHERE shot = 3 OR stage = 'x=y'
+----
+11
+
+# a delete: the file list still finds the shot's files and their deletes
+statement ok
+DELETE FROM t WHERE shot = 4 AND stage = 's0'
+
+query I
+SELECT count(*) FROM t WHERE shot = 4
+----
+7
+
+# files written before the table was partitioned, and under an older spec
+statement ok
+CREATE TABLE u (k INTEGER, g VARCHAR);
+
+statement ok
+INSERT INTO u VALUES (1, 'a'), (2, 'b');
+
+statement ok
+ALTER TABLE u SET PARTITIONED BY (k);
+
+statement ok
+INSERT INTO u VALUES (1, 'c'), (3, 'd');
+
+query II
+SELECT k, g FROM u WHERE k = 1 ORDER BY g
+----
+1	a
+1	c
+
+statement ok
+ALTER TABLE u SET PARTITIONED BY (g);
+
+statement ok
+INSERT INTO u VALUES (1, 'e');
+
+query II
+SELECT k, g FROM u WHERE k = 1 ORDER BY g
+----
+1	a
+1	c
+1	e
+
+query II
+SELECT k, g FROM u WHERE g IN ('a', 'c', 'e') ORDER BY g
+----
+1	a
+1	c
+1	e
+
+# only files of the current spec: pruning applies, results the same
+statement ok
+CREATE TABLE w (k INTEGER, g VARCHAR);
+
+statement ok
+ALTER TABLE w SET PARTITIONED BY (k, g);
+
+statement ok
+INSERT INTO w SELECT i % 5, 'g' || (i % 4), FROM range(100) r(i);
+
+query I
+SELECT count(*) FROM w WHERE k = 2 AND g = 'g1'
+----
+5
+
+query I
+SELECT count(*) FROM w WHERE k IN (0, 4) AND g = 'g3'
+----
+10
+
+# a bigint and a cast constant
+statement ok
+CREATE TABLE b (k BIGINT, x INTEGER);
+
+statement ok
+ALTER TABLE b SET PARTITIONED BY (k);
+
+statement ok
+INSERT INTO b SELECT i * 1000000000000, i FROM range(5) r(i);
+
+query I
+SELECT x FROM b WHERE k = 3000000000000
+----
+3
+
+query I
+SELECT x FROM b WHERE k = 3000000000000::DOUBLE
+----
+3

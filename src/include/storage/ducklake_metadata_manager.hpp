@@ -724,6 +724,21 @@ protected:
 	string BuildBucketPartitionPruningClause(
 	    DuckLakeTableEntry &table, const FilterPushdownInfo &filter_info,
 	    const string &partition_value_table = "{METADATA_CATALOG}.ducklake_file_partition_value");
+	//! Build a WHERE fragment that finds the files matching equality / IN-list filters on identity-partitioned
+	//! columns through ducklake_file_partition_value, one IN subquery per key, so that the file list starts from
+	//! the matching files instead of every file of the table. Returns "" when no filter qualifies, or when a file of
+	//! the table live at the snapshot was written under another partition spec (its partition values are not
+	//! comparable): the stats join alone prunes then, as before.
+	string BuildIdentityPartitionPruningClause(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot,
+	                                           const FilterPushdownInfo &filter_info,
+	                                           const string &metadata_table_prefix);
+	//! Whether every file of the table live at the snapshot was written with partition spec `partition_id`.
+	//! One small query, cached per (table, spec, snapshot).
+	bool AllFilesUsePartitionSpec(TableIndex table_id, idx_t partition_id, DuckLakeSnapshot snapshot,
+	                              const string &metadata_table_prefix);
+	//! A query of the metadata tables run on its own (not part of the file list), ready to Query(): an override
+	//! sends it to the metadata database as is
+	virtual string MetadataSideQuery(DuckLakeSnapshot snapshot, string query) const;
 	//! Emit the condition for a single-column filter, registering the stats its CTE must project
 	string GenerateColumnFilterCondition(const ColumnFilterInfo &column_filter, FilterSQLResult &result);
 	//! Emit the condition for a filter tree, combining the per-column conditions of its leaves.
@@ -731,8 +746,10 @@ protected:
 	string GenerateFilterTreeCondition(const DuckLakeFilterNode &node, FilterSQLResult &result,
 	                                   bool splice_into_parent = false);
 	virtual FilterSQLResult ConvertFilterPushdownToSQL(const FilterPushdownInfo &filter_info);
+	//! inline_ctes: never materialize the CTEs (the file list starts from a few files found through their
+	//! partition values, which the database joins best to the stats by index)
 	string GenerateCTESectionFromRequirements(const map<idx_t, CTERequirement> &requirements, TableIndex table_id,
-	                                          const string &metadata_table_prefix);
+	                                          const string &metadata_table_prefix, bool inline_ctes = false);
 	//! Whether the stats CTEs of the file list query are materialized, for a database that plans the query itself
 	virtual bool MaterializeStatsCTEs() const;
 	//! Join each column's stats CTE once. Leading newline per join, empty when there are none.
@@ -781,6 +798,10 @@ protected:
 	mutex paths_lock;
 	map<TableIndex, string> table_paths;
 	bool pending_cache_clear = false;
+
+private:
+	//! AllFilesUsePartitionSpec() results by "table_id:partition_id:snapshot_id"
+	unordered_map<string, bool> partition_spec_cache;
 };
 
 } // namespace duckdb
