@@ -2403,12 +2403,6 @@ string DuckLakeMetadataManager::GenerateFileListQuery(DuckLakeTableEntry &table,
 			}
 			identity_clause =
 			    BuildIdentityPartitionPruningClause(table, snapshot, *filter_info, metadata_table_prefix);
-			if (!identity_clause.empty()) {
-				if (!filter_result.where_conditions.empty()) {
-					filter_result.where_conditions += " AND ";
-				}
-				filter_result.where_conditions += identity_clause;
-			}
 		}
 	}
 	auto table_id = table.GetTableId();
@@ -2473,10 +2467,26 @@ string DuckLakeMetadataManager::GenerateFileListQuery(DuckLakeTableEntry &table,
 		              GetDeleteFileSelectList("del") + stats_select_list;
 	}
 
+	string data_files = metadata_table_prefix + ".ducklake_data_file data";
+	if (!identity_clause.empty()) {
+		// Find the files first, in a subquery the metadata database does not flatten (OFFSET 0). As plain conditions
+		// next to the stats joins, a query with 5 or more filtered columns has more than 8 tables to join: beyond
+		// PostgreSQL's join_collapse_limit, it reads every file of the table again.
+		data_files = StringUtil::Format(R"((
+    SELECT *
+    FROM %s
+    WHERE data.table_id=%d AND {SNAPSHOT_ID} >= data.begin_snapshot
+          AND ({SNAPSHOT_ID} < data.end_snapshot OR data.end_snapshot IS NULL)
+          AND %s
+    OFFSET 0
+    ) data)",
+		                                data_files, table_id.index, identity_clause);
+	}
+
 	// Add base query
 	query += StringUtil::Format(R"(
 SELECT %s
-FROM %s.ducklake_data_file data
+FROM %s
 %s
 LEFT JOIN (
     SELECT *
@@ -2486,8 +2496,8 @@ LEFT JOIN (
     ) del ON del.data_file_id = data.data_file_id
 WHERE data.table_id=%d AND {SNAPSHOT_ID} >= data.begin_snapshot AND ({SNAPSHOT_ID} < data.end_snapshot OR data.end_snapshot IS NULL)
 		)",
-	                            select_list, metadata_table_prefix, stats_join_list, metadata_table_prefix,
-	                            table_id.index, table_id.index);
+	                            select_list, data_files, stats_join_list, metadata_table_prefix, table_id.index,
+	                            table_id.index);
 
 	if (!filter_result.where_conditions.empty()) {
 		query += "\nAND " + filter_result.where_conditions;

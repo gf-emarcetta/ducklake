@@ -169,3 +169,23 @@ query I
 SELECT x FROM b WHERE k = 3000000000000::DOUBLE
 ----
 3
+
+# more filtered columns than PostgreSQL's join_collapse_limit leaves room for: the files are found in a subquery
+statement ok
+CREATE TABLE ducklake.wide (a VARCHAR, b INTEGER, c VARCHAR, d VARCHAR, e VARCHAR, x DOUBLE)
+
+statement ok
+ALTER TABLE ducklake.wide SET PARTITIONED BY (a, b, c)
+
+statement ok
+INSERT INTO ducklake.wide SELECT 'a' || (i % 2), i % 5, 'c' || (i % 3), 'd' || (i % 4), 'e' || (i % 7), i FROM range(840) t(i)
+
+query II
+SELECT count(*), sum(x) FROM ducklake.wide WHERE a = 'a1' AND b IN (1, 3) AND c = 'c0' AND d = 'd3' AND e IN ('e2', 'e5') AND x >= 100 AND x < 800
+----
+6	2814
+
+query II
+SELECT count(*), sum(x) FROM (SELECT * FROM ducklake.wide OFFSET 0) WHERE a = 'a1' AND b IN (1, 3) AND c = 'c0' AND d = 'd3' AND e IN ('e2', 'e5') AND x >= 100 AND x < 800
+----
+6	2814
